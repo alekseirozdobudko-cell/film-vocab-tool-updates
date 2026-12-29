@@ -1,0 +1,88 @@
+name: Publish signed Film Cards APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing draft release tag (cards-vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: film-cards-stable-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CARDS_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Install Android verification tools
+        run: sdkmanager 'build-tools;36.0.0'
+      - name: Verify the signed draft and publish
+        run: |
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const {execFileSync} = require('node:child_process');
+          const {createHash, verify, X509Certificate} = require('node:crypto');
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const tag = process.env.CARDS_TAG;
+          const repo = process.env.GITHUB_REPOSITORY;
+          const packageId = 'com.filmvocabtool.cards';
+          const fingerprint = '2139b8b74f0ca0fdbf361d80a87a6e8160c6a654cebed1993b2608a4f69d1a92';
+          const android = path.join(process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT, 'build-tools/36.0.0');
+          assert(/^cards-v\d+\.\d+\.\d+$/.test(tag), 'Invalid release tag');
+          const version = tag.slice(7);
+          const apkName = 'Film-Cards-' + version + '.apk';
+          const gh = (args, options = {}) => execFileSync('gh', args, options);
+          const releases = JSON.parse(gh(['api','--paginate','--slurp','repos/'+repo+'/releases?per_page=100'])).flat();
+          const draft = releases.find(r => r.tag_name === tag);
+          assert(draft?.draft && !draft.prerelease, 'Expected a stable draft release');
+          function readAsset(release, name, maximum) {
+            const item = release.assets.find(asset => asset.name === name && asset.state === 'uploaded');
+            assert(item && item.size > 0 && item.size <= maximum, 'Missing or invalid asset ' + name);
+            const bytes = gh(['api','-H','Accept: application/octet-stream','repos/'+repo+'/releases/assets/'+item.id],
+              {maxBuffer:maximum + 1024});
+            assert.equal(bytes.length,item.size, 'Incomplete asset ' + name);
+            return bytes;
+          }
+          const apk = readAsset(draft,apkName,128*1024*1024);
+          const apkPath = path.join(process.env.RUNNER_TEMP,apkName);
+          fs.writeFileSync(apkPath,apk,{flag:'wx'});
+          const proof = execFileSync(path.join(android,'apksigner'),
+            ['verify','--verbose','--print-certs','--print-certs-pem',apkPath],{encoding:'utf8'});
+          assert(proof.includes('Verifies') && proof.includes('Number of signers: 1') &&
+            /Verified using v[23] scheme .*: true/.test(proof), 'Expected one verified APK signer');
+          const pem = proof.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/)?.[0];
+          assert(pem,'Missing certificate in verifier output');
+          const certificate = new X509Certificate(pem);
+          assert.equal(createHash('sha256').update(certificate.raw).digest('hex'),fingerprint,'Unexpected APK signing certificate');
+          function manifest(release) {
+            const envelope = JSON.parse(readAsset(release,'filmcards-release.json',32768));
+            const payload = Buffer.from(envelope.manifest,'base64');
+            assert(verify('sha256',payload,certificate.publicKey,Buffer.from(envelope.signature,'base64')),
+              'Invalid signature for '+release.tag_name);
+            const item=JSON.parse(payload);
+            assert(item.format===1 && item.package===packageId && 'cards-v'+item.version===release.tag_name &&
+              Number.isSafeInteger(item.versionCode) && item.versionCode>41,'Invalid Android release manifest');
+            return item;
+          }
+          const m=manifest(draft);
+          assert(m.file===apkName && m.bytes===apk.length && typeof m.changes==='string' && m.changes.trim());
+          assert.equal(createHash('sha256').update(apk).digest('hex'),m.sha256,'APK differs from signed manifest');
+          const packageInfo=execFileSync(path.join(android,'aapt2'),['dump','badging',apkPath],{encoding:'utf8'});
+          assert(packageInfo.split('\n')[0].includes("name='"+packageId+"' versionCode='"+m.versionCode+"' versionName='"+version+"'"),
+            'APK package and version differ from signed manifest');
+          for (const previous of releases.filter(r=>!r.draft && !r.prerelease && /^cards-v\d+\.\d+\.\d+$/.test(r.tag_name))) {
+            assert(manifest(previous).versionCode<m.versionCode,'versionCode must increase across stable Android releases');
+          }
+          gh(['api','--method','PATCH','repos/'+repo+'/releases/'+draft.id,
+            '-F','draft=false','-f','make_latest=false'],{stdio:'ignore'});
+          console.log('Published',tag,'versionCode',m.versionCode,m.sha256);
+          NODE
