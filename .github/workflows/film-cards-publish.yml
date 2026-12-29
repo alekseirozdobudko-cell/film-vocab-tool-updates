@@ -17,13 +17,16 @@ concurrency:
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
       CARDS_TAG: ${{ inputs.tag }}
     steps:
       - name: Install Android verification tools
-        run: sdkmanager 'build-tools;36.0.0'
+        run: |
+          if [ ! -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;36.0.0'
+          fi
       - name: Verify the signed draft and publish
         run: |
           node <<'NODE'
